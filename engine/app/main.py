@@ -4,6 +4,7 @@ Routes :
 - GET  /health   : état du moteur
 - POST /analyze  : analyse locale (langage, lignes, structure Python), sans Claude
 - POST /explain  : explications ligne par ligne par Claude, en NDJSON streamé, puis enregistrement
+- POST /structure: gros programmes — fonctions, objets, plan et schémas, en NDJSON streamé, puis enregistrement
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from pydantic import BaseModel, Field
 from .analyzer import LANGUAGES, analyze
 from .config import Settings, get_settings
 from .explainer import ExplainError, stream_explanations
+from .structure import stream_structure
 from .supabase import SupabaseClient, SupabaseError
 
 
@@ -75,9 +77,10 @@ async def current_user(
     return user, token
 
 
-def check_size(code: str, s: Settings) -> None:
-    if len(code) > s.max_code_chars:
-        raise HTTPException(413, f"Code trop long : {s.max_code_chars} caractères au maximum.")
+def check_size(code: str, s: Settings, limit: int | None = None) -> None:
+    limit = limit or s.max_code_chars
+    if len(code) > limit:
+        raise HTTPException(413, f"Code trop long : {limit:_} caractères au maximum.".replace("_", " "))
 
 
 @app.get("/health")
@@ -87,7 +90,7 @@ async def health() -> dict:
 
 @app.post("/analyze")
 async def analyze_route(body: CodeIn, s: Settings = Depends(get_settings)) -> dict:
-    check_size(body.code, s)
+    check_size(body.code, s, s.max_structure_chars)
     return analyze(body.code, body.language).to_dict()
 
 
@@ -145,5 +148,64 @@ async def explain_route(
             yield _event({"type": "done", "id": saved["id"]})
         except SupabaseError:
             yield _event({"type": "done", "id": None, "warning": "Explication non enregistrée dans l'historique."})
+
+    return StreamingResponse(events(), media_type="application/x-ndjson")
+
+
+@app.post("/structure")
+async def structure_route(
+    body: ExplainIn,
+    request: Request,
+    auth: tuple[dict, str] = Depends(current_user),
+    sb: SupabaseClient = Depends(supabase),
+    s: Settings = Depends(get_settings),
+) -> StreamingResponse:
+    _, token = auth
+    check_size(body.code, s, s.max_structure_chars)
+    analysis = analyze(body.code, body.language)
+    if analysis.non_empty_count == 0:
+        raise HTTPException(422, "Le code est vide.")
+    try:
+        if await sb.count_today(token) >= s.daily_quota:
+            raise HTTPException(429, f"Quota atteint : {s.daily_quota} explications par jour.")
+    except SupabaseError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+    async def events() -> AsyncIterator[bytes]:
+        yield _event({"type": "meta", **analysis.to_dict()})
+        result: dict | None = None
+        try:
+            async for ev in stream_structure(
+                request.app.state.claude,
+                analysis,
+                body.level,
+                s.anthropic_bulk_model,
+                s.anthropic_model,
+                s.anthropic_effort,
+                s.structure_concurrency,
+            ):
+                if ev["type"] == "result":
+                    result = ev
+                else:
+                    yield _event(ev)
+        except ExplainError as exc:
+            yield _event({"type": "error", "message": str(exc)})
+            return
+        assert result is not None
+        first = next((l for l in analysis.lines if l.strip()), "Sans titre").strip()
+        row = {
+            "title": (body.title or first)[:120],
+            "language": analysis.language,
+            "level": body.level,
+            "code": "\n".join(analysis.lines),
+            "summary": result["overview"] or None,
+            "lines": [],
+            "structure": {k: result[k] for k in ("units", "parts", "diagrams", "chunks")},
+        }
+        try:
+            saved = await sb.save_explanation(token, row)
+            yield _event({"type": "done", "id": saved["id"]})
+        except SupabaseError:
+            yield _event({"type": "done", "id": None, "warning": "Analyse non enregistrée dans l'historique."})
 
     return StreamingResponse(events(), media_type="application/x-ndjson")
