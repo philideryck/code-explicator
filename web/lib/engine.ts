@@ -34,7 +34,7 @@ export async function streamExplain(
     signal,
   });
   if (!res.ok || !res.body) {
-    let message = `Le moteur a répondu ${res.status}.`;
+    let message = res.status === 413 ? "Code trop long : 20 000 caractères au maximum." : `Le moteur ne répond pas (erreur ${res.status}). Réessaie dans une minute.`;
     try {
       const body = await res.json();
       if (typeof body.detail === "string") message = body.detail;
