@@ -134,6 +134,9 @@ async def explain_route(
         except ExplainError as exc:
             yield _event({"type": "error", "message": str(exc)})
             return
+        except Exception as exc:  # filet de sécurité : le navigateur reçoit toujours une fin propre
+            yield _event({"type": "error", "message": f"Erreur du moteur : {type(exc).__name__}. Réessaie."})
+            return
         first = next((l for l in analysis.lines if l.strip()), "Sans titre").strip()
         row = {
             "title": (body.title or first)[:120],
@@ -191,7 +194,12 @@ async def structure_route(
         except ExplainError as exc:
             yield _event({"type": "error", "message": str(exc)})
             return
-        assert result is not None
+        except Exception as exc:  # filet de sécurité : le navigateur reçoit toujours une fin propre
+            yield _event({"type": "error", "message": f"Erreur du moteur : {type(exc).__name__}. Réessaie."})
+            return
+        if result is None:
+            yield _event({"type": "error", "message": "Analyse interrompue."})
+            return
         first = next((l for l in analysis.lines if l.strip()), "Sans titre").strip()
         row = {
             "title": (body.title or first)[:120],
