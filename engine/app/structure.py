@@ -28,6 +28,7 @@ from .explainer import LEVELS, ExplainError
 CHUNK_TARGET = 300  # lignes visées par bloc
 CHUNK_MAX = 450  # jamais plus de lignes que ça
 CHUNK_MAX_CHARS = 30_000  # ni plus de caractères (lignes très longues, code minifié)
+RETRY_BASE_SECONDS = 6  # attente avant de réessayer un appel à Claude (doublée à chaque essai)
 
 KINDS = {"fonction", "méthode", "classe", "objet", "section", "bloc", "variable", "requête", "style", "configuration", "interface", "module"}
 
@@ -249,12 +250,57 @@ def clean_diagram(raw: dict) -> dict | None:
     }
 
 
+_NAME = re.compile(
+    r"(?:def|class|function|fn|func|interface|struct|enum|trait|impl|module|namespace|type)\s+([A-Za-z_$][\w$]*)"
+    r"|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*="
+    r"|^\s*(?:public|private|protected|internal|static|final|override|async|\s)*[\w<>\[\],]+\s+([A-Za-z_]\w*)\s*\("
+    r"|<(script|style|body|head|section|main|header|footer|nav|template|form|article|aside)\b"
+    r"|^\s*([.#@]?[A-Za-z][\w\-:.#\[\]=\",\s>~+*()]*?)\s*\{\s*$",
+    re.IGNORECASE,
+)
+
+
+def local_units(lines: list[str], language: str, chunk: Chunk, reason: str) -> list[dict]:
+    """Unités repérées localement (sans Claude) : au moins les noms et les lignes."""
+    marks = sorted(m for m in boundaries(lines, language) if chunk.start <= m <= chunk.end)
+    if not marks or marks[0] != chunk.start:
+        marks = [chunk.start] + marks
+    units = []
+    for k, start in enumerate(marks[:80]):
+        end = (marks[k + 1] - 1) if k + 1 < len(marks) else chunk.end
+        first = lines[start - 1].strip()
+        m = _NAME.search(lines[start - 1])
+        name = next((g for g in (m.groups() if m else ()) if g), None) or (first[:60] or f"Lignes {start} à {end}")
+        low = first.lower()
+        kind = (
+            "classe" if low.startswith(("class ", "export class", "abstract class"))
+            else "fonction" if any(t in low for t in ("def ", "function", "fn ", "func ", "=>"))
+            else "section" if low.startswith("<")
+            else "style" if language == "css" or first.endswith("{") and not any(c in first for c in "();=")
+            else "bloc"
+        )
+        units.append({
+            "name": name.strip()[:160], "kind": kind, "parent": None, "start": start, "end": end,
+            "role": f"Repéré automatiquement ; non décrit par Claude ({reason}).",
+            "inputs": "", "outputs": "", "calls": [], "details": "", "flow": "",
+        })
+    return units
+
+
 def numbered_slice(lines: list[str], chunk: Chunk) -> str:
     width = len(str(chunk.end))
     return "\n".join(f"{i:>{width}} | {lines[i - 1]}" for i in range(chunk.start, chunk.end + 1))
 
 
+class Truncated(Exception):
+    """La réponse de Claude a été coupée (bloc trop riche) : on redécoupe le bloc."""
+
+
 async def _ask(client, model: str, effort: str, system: str, prompt: str, max_tokens: int) -> dict:
+    """Appel à Claude en streaming (obligatoire pour les longues réponses), JSON en retour.
+
+    Réessaie les erreurs passagères (surcharge, limite de débit, réseau, JSON illisible).
+    """
     request = dict(
         model=model,
         max_tokens=max_tokens,
@@ -264,30 +310,49 @@ async def _ask(client, model: str, effort: str, system: str, prompt: str, max_to
     )
     if model in {"claude-opus-5-5", "claude-sonnet-5-5"}:
         request.update(betas=["server-side-fallback-2026-07-01"], fallbacks="default")
-    last: Exception | None = None
-    for attempt in range(2):
+    last = "erreur inconnue"
+    for attempt in range(4):
+        if attempt:
+            await asyncio.sleep(min(60, RETRY_BASE_SECONDS * 2**attempt))
         try:
-            msg = await client.beta.messages.create(**request)
-        except anthropic.RateLimitError as exc:
-            last = exc
-            await asyncio.sleep(20 * (attempt + 1))
-            continue
+            async with client.beta.messages.stream(**request) as stream:
+                msg = await stream.get_final_message()
         except anthropic.AuthenticationError as exc:
-            raise ExplainError("La clé API Anthropic du moteur est invalide.") from exc
-        except anthropic.APIStatusError as exc:
-            last = exc
+            raise ExplainError("La clé API Anthropic du moteur est invalide.", fatal=True) from exc
+        except anthropic.PermissionDeniedError as exc:
+            raise ExplainError("La clé API Anthropic n'a pas accès à ce modèle.", fatal=True) from exc
+        except anthropic.NotFoundError as exc:
+            raise ExplainError(f"Modèle Claude introuvable : {model}.", fatal=True) from exc
+        except anthropic.RateLimitError as exc:
+            last = "limite de débit de l'API Claude"
+            retry = (exc.response.headers.get("retry-after") if exc.response is not None else None) or ""
+            if retry.isdigit() and RETRY_BASE_SECONDS:
+                await asyncio.sleep(min(60, int(retry)))
             continue
-        except anthropic.APIConnectionError as exc:
-            last = exc
+        except anthropic.BadRequestError as exc:
+            msg_txt = str(getattr(exc, "message", exc))
+            if "credit" in msg_txt.lower() or "billing" in msg_txt.lower():
+                raise ExplainError("Crédit Anthropic épuisé : recharge ton compte sur console.anthropic.com.", fatal=True) from exc
+            raise ExplainError(f"Requête refusée par l'API Claude : {msg_txt[:200]}") from exc
+        except anthropic.APIStatusError as exc:
+            last = f"API Claude indisponible ({exc.status_code})"
+            continue
+        except anthropic.APIConnectionError:
+            last = "API Claude injoignable"
+            continue
+        except Exception as exc:  # erreur imprévue : ne jamais faire tomber toute l'analyse
+            last = f"{type(exc).__name__}: {str(exc)[:160]}"
             continue
         if msg.stop_reason == "refusal":
-            raise ExplainError("Claude a refusé d'analyser ce code.")
-        text = "".join(getattr(b, "text", "") for b in msg.content)
+            raise ExplainError("Claude a refusé d'analyser ce passage.")
+        text = "".join(getattr(b, "text", "") or "" for b in msg.content)
         try:
             return extract_json(text)
-        except ValueError as exc:
-            last = exc
-    raise ExplainError(f"Analyse impossible ({type(last).__name__}).")
+        except ValueError:
+            if msg.stop_reason == "max_tokens":
+                raise Truncated()
+            last = "réponse illisible"
+    raise ExplainError(f"Analyse impossible : {last}.")
 
 
 async def analyze_chunk(client, analysis: Analysis, chunk: Chunk, level: str, model: str, effort: str, plan: str) -> dict:
@@ -299,7 +364,15 @@ async def analyze_chunk(client, analysis: Analysis, chunk: Chunk, level: str, mo
             f"Extrait à décrire, lignes {chunk.start} à {chunk.end} :\n" + numbered_slice(analysis.lines, chunk),
         ]
     )
-    data = await _ask(client, model, effort, CHUNK_SYSTEM, prompt, 24_000)
+    try:
+        data = await _ask(client, model, effort, CHUNK_SYSTEM, prompt, 24_000)
+    except Truncated:
+        if chunk.end - chunk.start < 40:
+            raise ExplainError("Bloc trop dense pour être décrit.")
+        mid = (chunk.start + chunk.end) // 2
+        a = await analyze_chunk(client, analysis, Chunk(chunk.start, mid), level, model, effort, plan)
+        b = await analyze_chunk(client, analysis, Chunk(mid + 1, chunk.end), level, model, effort, plan)
+        return {"summary": " ".join(x for x in (a["summary"], b["summary"]) if x), "units": a["units"] + b["units"]}
     units = [u for raw in data.get("units") or [] if isinstance(raw, dict) and (u := clean_unit(raw, chunk))]
     if not units:
         units = [
@@ -367,16 +440,25 @@ async def stream_structure(
 
     sem = asyncio.Semaphore(max(1, concurrency))
 
+    stop = asyncio.Event()  # posé dès qu'une erreur fatale survient : les autres blocs ne partent pas
+
     async def run(i: int, chunk: Chunk):
         async with sem:
+            if stop.is_set():
+                return i, None, ExplainError("Analyse arrêtée.", fatal=True)
             try:
                 return i, await analyze_chunk(client, analysis, chunk, level, chunk_model, effort, plan), None
             except ExplainError as exc:
-                return i, None, str(exc)
+                if exc.fatal:
+                    stop.set()
+                return i, None, exc
+            except Exception as exc:  # jamais d'exception non rattrapée dans une tâche
+                return i, None, ExplainError(f"{type(exc).__name__}: {str(exc)[:160]}")
 
     tasks = [asyncio.create_task(run(i, c)) for i, c in enumerate(chunks)]
     results: dict[int, dict] = {}
     done = 0
+    failures = 0
     try:
         pending = set(tasks)
         while pending:
@@ -384,18 +466,16 @@ async def stream_structure(
             if not finished:
                 yield {"type": "ping"}  # garde la connexion ouverte pendant les longues analyses
                 continue
-            for task in finished:
+            for task in sorted(finished, key=lambda t: t.result()[0]):
                 i, data, error = task.result()
                 done += 1
-                if error and "clé API" in error:
-                    raise ExplainError(error)
                 if data is None:
+                    failures += 1
+                    # Erreur de configuration (clé, modèle, crédit) : inutile de continuer.
+                    if getattr(error, "fatal", False) or (failures >= 3 and failures == done):
+                        raise ExplainError(str(error))
                     c = chunks[i]
-                    data = {
-                        "summary": "",
-                        "units": [{"name": f"Lignes {c.start} à {c.end}", "kind": "bloc", "parent": None, "start": c.start, "end": c.end,
-                                   "role": "Bloc non analysé (erreur passagère).", "inputs": "", "outputs": "", "calls": [], "details": "", "flow": ""}],
-                    }
+                    data = {"summary": "", "units": local_units(analysis.lines, analysis.language, c, str(error).rstrip("."))}
                     yield {"type": "warning", "message": f"Lignes {c.start} à {c.end} : {error}"}
                 results[i] = data
                 for unit in data["units"]:
@@ -417,7 +497,7 @@ async def stream_structure(
         yield {"type": "ping"}
     try:
         synth = synth_task.result()
-    except ExplainError as exc:
+    except Exception as exc:
         yield {"type": "warning", "message": f"Vue d'ensemble indisponible : {exc}"}
         synth = {"overview": " ".join(s for s in summaries if s)[:3000], "parts": [], "diagrams": []}
 
