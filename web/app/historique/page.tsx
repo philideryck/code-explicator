@@ -4,7 +4,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 import { useAuth } from "@/components/AuthProvider";
 import { ExplanationCard } from "@/components/ExplanationCard";
-import { listExplanations, updateExplanation } from "@/lib/history";
+import { deleteExplanation, listExplanations, updateExplanation } from "@/lib/history";
 import { LANGUAGES, type Explanation } from "@/lib/types";
 
 export default function HistoryPage() {
@@ -14,6 +14,10 @@ export default function HistoryPage() {
   const [query, setQuery] = useState("");
   const [lang, setLang] = useState("all");
   const [onlyFav, setOnlyFav] = useState(false);
+  const [selecting, setSelecting] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (ready && !session) router.replace("/connexion");
@@ -34,6 +38,30 @@ export default function HistoryPage() {
   async function toggleFavorite(item: Explanation) {
     setItems((list) => list?.map((x) => (x.id === item.id ? { ...x, is_favorite: !x.is_favorite } : x)) ?? null);
     await updateExplanation(item.id, { is_favorite: !item.is_favorite }).catch(() => {});
+  }
+
+  async function removeMany(ids: string[]) {
+    if (ids.length === 0) return;
+    const msg = ids.length === 1 ? "Effacer cette explication ? C'est définitif." : `Effacer ces ${ids.length} explications ? C'est définitif.`;
+    if (!window.confirm(msg)) return;
+    setBusy(true);
+    const results = await Promise.allSettled(ids.map((id) => deleteExplanation(id)));
+    const ok = new Set(ids.filter((_, i) => results[i].status === "fulfilled"));
+    setItems((list) => list?.filter((x) => !ok.has(x.id)) ?? null);
+    setSelected(new Set());
+    setBusy(false);
+    const failed = ids.length - ok.size;
+    setNotice(failed ? `${ok.size} effacée(s), ${failed} impossible(s) à effacer. Réessaie.` : `${ok.size} explication(s) effacée(s).`);
+    if (!failed) setSelecting(false);
+  }
+
+  function toggleSelect(item: Explanation) {
+    setSelected((s) => {
+      const n = new Set(s);
+      if (n.has(item.id)) n.delete(item.id);
+      else n.add(item.id);
+      return n;
+    });
   }
 
   const chip = (active: boolean) =>
@@ -62,7 +90,31 @@ export default function HistoryPage() {
         {langs.map((l) => (
           <button key={l} className={chip(lang === l)} onClick={() => setLang(l)}>{LANGUAGES[l] ?? l}</button>
         ))}
+        {items && items.length > 0 && (
+          <div className="flex flex-wrap gap-2 sm:ml-auto">
+            {!selecting ? (
+              <button className="rounded-full border border-red-300 px-3 py-1 text-sm text-red-600 hover:bg-red-50 dark:border-red-800 dark:text-red-400 dark:hover:bg-red-950/40" onClick={() => { setSelecting(true); setNotice(null); }}>
+                🗑️ Effacer…
+              </button>
+            ) : (
+              <>
+                <button className={chip(false)} onClick={() => setSelected(new Set(shown.map((i) => i.id)))}>Tout cocher ({shown.length})</button>
+                <button className={chip(false)} onClick={() => setSelected(new Set())}>Tout décocher</button>
+                <button
+                  disabled={busy || selected.size === 0}
+                  onClick={() => removeMany([...selected])}
+                  className="rounded-full bg-red-600 px-3 py-1 text-sm font-medium text-white hover:bg-red-700 disabled:opacity-50"
+                >
+                  {busy ? "Effacement…" : `Effacer la sélection (${selected.size})`}
+                </button>
+                <button className={chip(false)} onClick={() => { setSelecting(false); setSelected(new Set()); }}>Annuler</button>
+              </>
+            )}
+          </div>
+        )}
       </div>
+
+      {notice && <p role="status" className="text-sm muted">{notice}</p>}
 
       {items && shown.length === 0 && (
         <div className="card p-10 text-center">
@@ -73,7 +125,14 @@ export default function HistoryPage() {
 
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
         {shown.map((item) => (
-          <ExplanationCard key={item.id} item={item} onToggleFavorite={toggleFavorite} />
+          <ExplanationCard
+            key={item.id}
+            item={item}
+            onToggleFavorite={selecting ? undefined : toggleFavorite}
+            onDelete={selecting ? undefined : (i) => removeMany([i.id])}
+            selected={selected.has(item.id)}
+            onSelect={selecting ? toggleSelect : undefined}
+          />
         ))}
       </div>
     </div>
