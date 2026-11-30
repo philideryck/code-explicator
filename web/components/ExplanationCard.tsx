@@ -27,7 +27,7 @@ export function ExplanationCard({ item, onToggleFavorite }: { item: Explanation;
       <pre className="mt-3 h-[5.5rem] overflow-hidden rounded-lg bg-[var(--surface-2)] px-3 py-2 font-mono text-xs leading-5 muted">{preview}</pre>
       <div className="mt-3 flex items-center gap-2 text-xs muted">
         <span className="rounded-full bg-brand-100 px-2 py-0.5 font-medium text-brand-700 dark:bg-brand-900/50 dark:text-brand-200">{LANGUAGES[item.language] ?? item.language}</span>
-        <span>{item.lines.length} explications</span>
+        <span>{item.structure ? `🗺️ ${item.structure.units.length} fonctions et objets` : `${item.lines.length} explications`}</span>
         <span className="ml-auto">{dateFmt.format(new Date(item.created_at))}</span>
       </div>
     </div>
