@@ -110,7 +110,11 @@ def build_user_prompt(analysis: Analysis, level: str) -> str:
 
 
 class ExplainError(Exception):
-    """Erreur présentable à l'utilisateur."""
+    """Erreur présentable à l'utilisateur. « fatal » : inutile de réessayer (clé, modèle, crédit)."""
+
+    def __init__(self, message: str = "", fatal: bool = False) -> None:
+        super().__init__(message)
+        self.fatal = fatal
 
 
 async def stream_explanations(
