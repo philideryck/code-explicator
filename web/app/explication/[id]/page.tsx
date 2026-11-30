@@ -5,8 +5,9 @@ import { useParams, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { useAuth } from "@/components/AuthProvider";
 import { ExplanationView } from "@/components/ExplanationView";
+import { StructureView } from "@/components/StructureView";
 import { deleteExplanation, getExplanation, newSlug, updateExplanation } from "@/lib/history";
-import type { Explanation } from "@/lib/types";
+import { PREFILL_KEY, type Explanation } from "@/lib/types";
 
 export default function ExplanationPage() {
   const { id } = useParams<{ id: string }>();
@@ -43,21 +44,7 @@ export default function ExplanationPage() {
 
   const btn = "rounded-lg px-2.5 py-1.5 text-sm hover:bg-[var(--surface-2)]";
 
-  return (
-    <div className="space-y-4">
-      <input
-        aria-label="Titre de l'explication"
-        defaultValue={item.title}
-        onBlur={(e) => e.target.value.trim() && e.target.value !== item.title && patch({ title: e.target.value.trim() })}
-        className="w-full bg-transparent text-2xl font-bold tracking-tight outline-none focus:underline decoration-brand-300"
-      />
-      <ExplanationView
-        code={item.code}
-        language={item.language}
-        level={item.level}
-        lines={item.lines}
-        summary={item.summary}
-        actions={
+  const actions = (
           <>
             <button onClick={() => patch({ is_favorite: !item.is_favorite })} aria-pressed={item.is_favorite} className={`${btn} ${item.is_favorite ? "text-amber-500" : "muted"}`}>
               {item.is_favorite ? "★ Favori" : "☆ Favori"}
@@ -79,8 +66,41 @@ export default function ExplanationPage() {
               Supprimer
             </button>
           </>
-        }
+  );
+
+  return (
+    <div className="space-y-4">
+      <input
+        aria-label="Titre de l'explication"
+        defaultValue={item.title}
+        onBlur={(e) => e.target.value.trim() && e.target.value !== item.title && patch({ title: e.target.value.trim() })}
+        className="w-full bg-transparent text-2xl font-bold tracking-tight outline-none focus:underline decoration-brand-300"
       />
+      {item.structure ? (
+        <StructureView
+          code={item.code}
+          language={item.language}
+          level={item.level}
+          overview={item.summary}
+          units={item.structure.units}
+          parts={item.structure.parts}
+          diagrams={item.structure.diagrams}
+          onExplainUnit={(_u, src) => {
+            sessionStorage.setItem(PREFILL_KEY, JSON.stringify({ code: src, language: item.language, level: item.level }));
+            router.push("/");
+          }}
+          actions={actions}
+        />
+      ) : (
+        <ExplanationView
+          code={item.code}
+          language={item.language}
+          level={item.level}
+          lines={item.lines}
+          summary={item.summary}
+          actions={actions}
+        />
+      )}
     </div>
   );
 }
