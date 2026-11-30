@@ -9,6 +9,8 @@ import { analyzeCode, streamExplain } from "@/lib/engine";
 import { listExplanations, updateExplanation } from "@/lib/history";
 import { LANGUAGES, LEVELS, type Explanation, type Level, type LineExplanation } from "@/lib/types";
 
+const MAX_CHARS = 20_000;
+
 const SAMPLE = `def moyenne(notes):
     if not notes:
         return 0
@@ -39,15 +41,21 @@ export default function HomePage() {
 
   // Détection du langage par le moteur Python, après une courte pause de frappe.
   useEffect(() => {
-    if (language !== "auto" || code.trim().length < 8) return setDetected(null);
+    if (language !== "auto" || code.trim().length < 8 || code.length > MAX_CHARS) return setDetected(null);
     const t = setTimeout(() => {
       analyzeCode(code).then((a) => setDetected(a.language)).catch(() => setDetected(null));
     }, 500);
     return () => clearTimeout(t);
   }, [code, language]);
 
+  const tooLong = code.length > MAX_CHARS;
+
   async function explain() {
     if (!session || !code.trim() || streaming) return;
+    if (tooLong) {
+      setError(`Ton code fait ${code.length.toLocaleString("fr-FR")} caractères : le maximum est ${MAX_CHARS.toLocaleString("fr-FR")} (environ 500 lignes). Colle seulement la partie à expliquer.`);
+      return;
+    }
     const lang = language === "auto" ? detected ?? "auto" : language;
     abortRef.current = new AbortController();
     setRun({ code: code.replace(/\s+$/, ""), language: lang === "auto" ? "text" : lang, level });
@@ -148,8 +156,14 @@ export default function HomePage() {
           }}
           spellCheck={false}
           placeholder="// Colle ton code ici"
+          aria-describedby="code-count"
           className="mt-4 h-72 w-full resize-y rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4 font-mono text-[13px] leading-6 outline-none focus:border-brand-400 focus:ring-2 focus:ring-brand-200 dark:focus:ring-brand-900"
         />
+
+        <p id="code-count" className={`mt-1 text-right text-xs ${tooLong ? "font-semibold text-red-600" : "muted"}`}>
+          {code.length.toLocaleString("fr-FR")} / {MAX_CHARS.toLocaleString("fr-FR")} caractères
+          {tooLong && " : trop long, colle seulement la partie à expliquer (environ 500 lignes maximum)"}
+        </p>
 
         <div className="mt-4 flex flex-col gap-4 sm:flex-row sm:items-end">
           <div>
@@ -181,7 +195,7 @@ export default function HomePage() {
 
           <button
             onClick={explain}
-            disabled={!code.trim()}
+            disabled={!code.trim() || tooLong}
             className="rounded-xl bg-brand-600 px-6 py-2.5 font-medium text-white shadow-sm hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-50 sm:ml-auto"
           >
             Expliquer{shownLang ? ` le ${LANGUAGES[shownLang]}` : ""}
