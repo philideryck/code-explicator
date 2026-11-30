@@ -135,6 +135,12 @@ def detect_language(code: str, hint: str | None = None) -> tuple[str, bool]:
         except ClassNotFound:
             pass
 
+    head = code.lstrip()[:300].lower()
+    if head.startswith("<!doctype html") or head.startswith("<html"):
+        return "html", True
+    if head.startswith("<?php"):
+        return "php", True
+
     scores = {lang: sum(code.count(tok) for tok in toks) for lang, toks in _HINTS}
     best = max(scores, key=scores.get)
     if scores[best] >= 2:
