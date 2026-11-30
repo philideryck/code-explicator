@@ -13,6 +13,10 @@ class Settings(BaseSettings):
     anthropic_model: str = "claude-opus-5-5"
     anthropic_effort: str = "medium"
     max_code_chars: int = 20_000
+    # Mode Structure : gros fichiers, blocs analysés en parallèle par un modèle plus économique.
+    max_structure_chars: int = 1_000_000
+    anthropic_bulk_model: str = "claude-sonnet-5-5"
+    structure_concurrency: int = 4
     daily_quota: int = 50
     cors_origins: str = "http://localhost:3000"
     # Le site sur Render, quel que soit le suffixe que Render ajoute à son adresse.
