@@ -1,0 +1,43 @@
+# Blueprint Render : le moteur Python et le site, reliés automatiquement.
+services:
+  - type: web
+    name: code-explicator-moteur
+    runtime: docker
+    rootDir: engine
+    dockerfilePath: ./Dockerfile
+    plan: free
+    region: frankfurt
+    healthCheckPath: /health
+    envVars:
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: SUPABASE_URL
+        value: https://dcepyuclspdcgjczbklz.supabase.co
+      - key: SUPABASE_PUBLISHABLE_KEY
+        value: sb_publishable_IzMwVkrVMyj3Rb-5YjI7vQ_dnJYsSVC
+      - key: ANTHROPIC_MODEL
+        value: claude-opus-5-5
+      - key: DAILY_QUOTA
+        value: "50"
+      # Adresse publique du site (la propriété « host » de Render ne donne que le nom interne).
+      - key: CORS_ORIGINS
+        value: https://code-explicator-app.onrender.com
+
+  - type: web
+    name: code-explicator-app
+    runtime: node
+    rootDir: web
+    plan: free
+    region: frankfurt
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NEXT_PUBLIC_SUPABASE_URL
+        value: https://dcepyuclspdcgjczbklz.supabase.co
+      - key: NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
+        value: sb_publishable_IzMwVkrVMyj3Rb-5YjI7vQ_dnJYsSVC
+      # Adresse publique du moteur, appelée par le navigateur.
+      - key: NEXT_PUBLIC_ENGINE_URL
+        value: https://code-explicator-moteur.onrender.com

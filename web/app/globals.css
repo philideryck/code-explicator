@@ -1,0 +1,67 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+@theme {
+  --font-sans: var(--font-jakarta), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains), ui-monospace, SFMono-Regular, monospace;
+  --color-brand-50: #f5f3ff;
+  --color-brand-100: #ede9fe;
+  --color-brand-200: #ddd6fe;
+  --color-brand-300: #c4b5fd;
+  --color-brand-400: #a78bfa;
+  --color-brand-500: #8b5cf6;
+  --color-brand-600: #7c3aed;
+  --color-brand-700: #6d28d9;
+  --color-brand-900: #4c1d95;
+}
+
+:root {
+  --bg: #f8f7fc;
+  --surface: #ffffff;
+  --surface-2: #f3f1fa;
+  --border: #e6e3f0;
+  --text: #1c1830;
+  --muted: #6b6684;
+  --line-active: #ede9fe;
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  --bg: #0f0d17;
+  --surface: #17141f;
+  --surface-2: #1f1b2b;
+  --border: #2c2740;
+  --text: #ece9f6;
+  --muted: #9b95b3;
+  --line-active: #2e2450;
+  color-scheme: dark;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 1rem;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+/* Shiki : couleur claire par défaut, sombre via la variable fournie par token. */
+[data-theme="dark"] .tok {
+  color: var(--shiki-dark) !important;
+}
+
+.code-line {
+  transition: background-color 120ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .code-line { transition: none; }
+}
