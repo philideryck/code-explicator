@@ -10,6 +10,8 @@ import { listExplanations, updateExplanation } from "@/lib/history";
 import { LANGUAGES, LEVELS, type Explanation, type Level, type LineExplanation } from "@/lib/types";
 
 const MAX_CHARS = 20_000;
+// Adresse publique du moteur : le navigateur le réveille dès l'ouverture de la page (offre gratuite Render).
+const ENGINE_PUBLIC_URL = "https://code-explicator-moteur.onrender.com";
 
 const SAMPLE = `def moyenne(notes):
     if not notes:
@@ -38,6 +40,15 @@ export default function HomePage() {
   useEffect(() => {
     if (session) listExplanations(6).then(setRecent).catch(() => {});
   }, [session, savedId]);
+
+  // Réveille le moteur pendant que l'utilisateur colle son code (réponse ignorée).
+  useEffect(() => {
+    if (!session) return;
+    const wake = () => fetch(`${ENGINE_PUBLIC_URL}/health`, { mode: "no-cors", cache: "no-store" }).catch(() => {});
+    wake();
+    const t = setInterval(wake, 10 * 60 * 1000);
+    return () => clearInterval(t);
+  }, [session]);
 
   // Détection du langage par le moteur Python, après une courte pause de frappe.
   useEffect(() => {
