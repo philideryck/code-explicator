@@ -7,7 +7,7 @@ import { ExplanationCard } from "@/components/ExplanationCard";
 import { ExplanationView } from "@/components/ExplanationView";
 import { StructureView, type StructureProgress } from "@/components/StructureView";
 import { analyzeCode, streamExplain, streamStructure } from "@/lib/engine";
-import { listExplanations, updateExplanation } from "@/lib/history";
+import { deleteExplanation, listExplanations, updateExplanation } from "@/lib/history";
 import {
   LANGUAGES,
   LEVELS,
@@ -60,6 +60,7 @@ export default function HomePage() {
   const [level, setLevel] = useState<Level>("debutant");
   const [mode, setMode] = useState<Mode>("lignes");
   const [recent, setRecent] = useState<Explanation[]>([]);
+  const [hint, setHint] = useState<string | null>(null);
 
   // Ligne par ligne
   const [run, setRun] = useState<null | { code: string; language: string; level: Level; title?: string }>(null);
@@ -220,10 +221,39 @@ export default function HomePage() {
   }
 
   function start() {
-    if (tooLong || !code.trim()) return;
+    if (!code.trim()) {
+      setHint("Colle d'abord ton code dans le grand cadre ci-dessus, ou clique sur « Essayer avec un exemple ».");
+      document.getElementById("code")?.focus();
+      return;
+    }
+    if (tooLong) {
+      setHint(`Ce code est trop long : ${fmt(MAX_STRUCTURE_MODE)} caractères au maximum.`);
+      return;
+    }
+    if (!session) {
+      setHint("Ta session a expiré : reconnecte-toi puis recommence.");
+      return;
+    }
+    setHint(null);
     if (effectiveMode === "structure") return explainStructure();
     const lang = language === "auto" ? detected ?? "auto" : language;
     return explainLines(code, lang, level);
+  }
+
+  // « Expliquer » dans le menu : revient au formulaire même si une explication est affichée.
+  useEffect(() => {
+    const onNew = () => reset();
+    window.addEventListener("ce:nouveau", onNew);
+    return () => window.removeEventListener("ce:nouveau", onNew);
+  });
+
+  async function removeRecent(item: Explanation) {
+    if (!window.confirm(`Effacer « ${item.title} » ? C'est définitif.`)) return;
+    setRecent((list) => list.filter((x) => x.id !== item.id));
+    await deleteExplanation(item.id).catch(() => {
+      setHint("Impossible d'effacer cette explication. Réessaie.");
+      listExplanations(6).then(setRecent).catch(() => {});
+    });
   }
 
   function reset() {
@@ -332,7 +362,10 @@ export default function HomePage() {
         <textarea
           id="code"
           value={code}
-          onChange={(e) => setCode(e.target.value)}
+          onChange={(e) => {
+            setCode(e.target.value);
+            if (hint) setHint(null);
+          }}
           onKeyDown={(e) => {
             if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) start();
           }}
@@ -401,7 +434,7 @@ export default function HomePage() {
 
           <button
             onClick={start}
-            disabled={!code.trim() || tooLong}
+            disabled={streaming}
             className="rounded-xl bg-brand-600 px-6 py-2.5 font-medium text-white shadow-sm hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-50 sm:ml-auto"
           >
             {effectiveMode === "structure" ? "Analyser la structure" : "Expliquer"}
@@ -409,6 +442,9 @@ export default function HomePage() {
             <span className="ml-2 hidden text-xs opacity-70 sm:inline">Ctrl+Entrée</span>
           </button>
         </div>
+        {hint && (
+          <p role="alert" className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:bg-amber-950/40 dark:text-amber-200">{hint}</p>
+        )}
         {effectiveMode === "structure" && code.length > 100_000 && (
           <p className="mt-3 text-xs muted">Gros programme : compte quelques minutes. Les fonctions s'affichent au fur et à mesure de la lecture.</p>
         )}
@@ -422,7 +458,7 @@ export default function HomePage() {
           </div>
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {recent.map((item) => (
-              <ExplanationCard key={item.id} item={item} onToggleFavorite={toggleFavorite} />
+              <ExplanationCard key={item.id} item={item} onToggleFavorite={toggleFavorite} onDelete={removeRecent} />
             ))}
           </div>
         </section>
