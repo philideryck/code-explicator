@@ -85,16 +85,57 @@ def test_clean_unit_clamps_lines_and_kind():
     assert clean_unit({"kind": "fonction"}, Chunk(1, 2)) is None
 
 
-class FakeMessages:
-    """Répond comme Claude : un JSON par bloc, puis la synthèse."""
+import re
 
-    def __init__(self, fail_first_chunk: bool = False):
-        self.calls = []
+import anthropic
+import httpx2 as httpx  # le SDK anthropic utilise httpx2
+
+from app import structure as structure_mod
+
+
+@pytest.fixture(autouse=True)
+def no_wait(monkeypatch):
+    monkeypatch.setattr(structure_mod, "RETRY_BASE_SECONDS", 0)
+
+
+def sse(text: str, stop: str = "end_turn") -> str:
+    """Réponse streamée au format exact de l'API Claude (Server-Sent Events)."""
+    events = [
+        ("message_start", {"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "content": [],
+                                                                  "model": "m", "stop_reason": None, "stop_sequence": None,
+                                                                  "usage": {"input_tokens": 10, "output_tokens": 1}}}),
+        ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+    ]
+    for k in range(0, len(text), 50):
+        events.append(("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text[k:k + 50]}}))
+    events += [
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None}, "usage": {"output_tokens": 5}}),
+        ("message_stop", {"type": "message_stop"}),
+    ]
+    return "".join(f"event: {e}\ndata: {json.dumps(d)}\n\n" for e, d in events)
+
+
+class FakeAPI:
+    """Faux serveur de l'API Claude, branché sous le vrai SDK anthropic (httpx.MockTransport)."""
+
+    def __init__(self, fail_first_chunk=False, status=None, truncate_big=False, flaky=0):
+        self.requests = []
         self.fail_first_chunk = fail_first_chunk
+        self.status = status
+        self.truncate_big = truncate_big
+        self.flaky = flaky
 
-    async def create(self, **kw):
-        self.calls.append(kw)
-        prompt = kw["messages"][0]["content"]
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        self.requests.append(body)
+        if self.status:
+            return httpx.Response(self.status, json={"type": "error", "error": {"type": "x", "message": "refusé"}})
+        if self.flaky:
+            self.flaky -= 1
+            return httpx.Response(529, json={"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}})
+        assert body.get("stream") is True, "les appels doivent être streamés"
+        prompt = body["messages"][0]["content"]
         if "Toutes les unités" in prompt:
             data = {
                 "overview": "Un programme de test.",
@@ -104,19 +145,22 @@ class FakeMessages:
                     {"kind": "ordinogramme", "title": "Déroulé", "caption": "d", "mermaid": "```mermaid\nflowchart TD\n  S([\"Début\"]) --> F([\"Fin\"])\n```"},
                 ],
             }
-        else:
-            import re
-
-            m = re.search(r"lignes (\d+) à (\d+)", prompt)
-            start, end = int(m.group(1)), int(m.group(2))
-            if self.fail_first_chunk and start == 1:
-                return SimpleNamespace(stop_reason="end_turn", content=[SimpleNamespace(text="pas du JSON")])
-            data = {"summary": f"Bloc {start}-{end}.", "units": [{"name": f"u{start}", "kind": "fonction", "start": start, "end": end, "role": "r", "calls": []}]}
-        return SimpleNamespace(stop_reason="end_turn", content=[SimpleNamespace(text=json.dumps(data))])
+            return httpx.Response(200, text=sse(json.dumps(data)), headers={"content-type": "text/event-stream"})
+        m = re.search(r"lignes (\d+) à (\d+)", prompt)
+        start, end = int(m.group(1)), int(m.group(2))
+        if self.fail_first_chunk and start == 1:
+            return httpx.Response(200, text=sse("pas du JSON"), headers={"content-type": "text/event-stream"})
+        if self.truncate_big and end - start > 100:
+            return httpx.Response(200, text=sse('{"summary": "coupé', stop="max_tokens"), headers={"content-type": "text/event-stream"})
+        data = {"summary": f"Bloc {start}-{end}.", "units": [{"name": f"u{start}", "kind": "fonction", "start": start, "end": end, "role": "r", "calls": []}]}
+        return httpx.Response(200, text=sse(json.dumps(data)), headers={"content-type": "text/event-stream"})
 
 
 def fake_client(**kw):
-    return SimpleNamespace(beta=SimpleNamespace(messages=FakeMessages(**kw)))
+    api = FakeAPI(**kw)
+    client = anthropic.AsyncAnthropic(api_key="test", max_retries=0, http_client=httpx.AsyncClient(transport=httpx.MockTransport(api)))
+    client.api = api
+    return client
 
 
 async def collect(gen):
@@ -135,9 +179,9 @@ def test_stream_structure_on_big_file():
     assert result["chunks"] == n_chunks and len(result["units"]) == n_chunks
     assert [u["start"] for u in result["units"]] == sorted(u["start"] for u in result["units"])
     assert result["diagrams"][1]["mermaid"].startswith("flowchart TD")
-    models = {c["model"] for c in client.beta.messages.calls}
+    models = {c["model"] for c in client.api.requests}
     assert models == {"claude-sonnet-5-5", "claude-opus-5-5"}
-    assert sum(1 for c in client.beta.messages.calls if c["model"] == "claude-opus-5-5") == 1
+    assert sum(1 for c in client.api.requests if c["model"] == "claude-opus-5-5") == 1
 
 
 def test_failed_chunk_becomes_warning_not_crash():
@@ -145,7 +189,9 @@ def test_failed_chunk_becomes_warning_not_crash():
     events = asyncio.run(collect(stream_structure(fake_client(fail_first_chunk=True), a, "expert", "m", "m", "low", 2)))
     assert any(e["type"] == "warning" for e in events)
     assert events[-1]["type"] == "result"
-    assert events[-1]["units"][0]["role"].startswith("Bloc non analysé")
+    first = events[-1]["units"][0]
+    assert first["role"].startswith("Repéré automatiquement") and first["name"] == "import os"  # repli local : premier bloc du fichier
+    assert any(u["name"] == "fonction_0" for u in events[-1]["units"])
 
 
 class FakeSupabase:
@@ -198,3 +244,40 @@ def test_limits(api):
     assert api.post("/structure", json={"code": "x" * 1_000_001}, headers=h).status_code == 413
     assert api.post("/structure", json={"code": "x = 1"}).status_code == 401
     assert api.post("/analyze", json={"code": big_python()}).status_code == 200
+
+
+def test_bad_key_stops_immediately_with_clear_message():
+    a = analyze(big_python(200))
+    client = fake_client(status=401)
+    with pytest.raises(Exception) as err:
+        asyncio.run(collect(stream_structure(client, a, "debutant", "m", "m", "low", 4)))
+    assert "clé API" in str(err.value)
+    assert len(client.api.requests) <= 4  # pas une avalanche d'appels
+
+
+def test_overloaded_api_is_retried():
+    a = analyze(big_python(20))
+    client = fake_client(flaky=2)
+    events = asyncio.run(collect(stream_structure(client, a, "debutant", "m", "m", "low", 1)))
+    assert events[-1]["type"] == "result" and not any(e["type"] == "warning" for e in events)
+
+
+def test_truncated_answer_splits_the_block():
+    a = analyze(big_python(60))
+    client = fake_client(truncate_big=True)
+    events = asyncio.run(collect(stream_structure(client, a, "debutant", "m", "m", "low", 2)))
+    units = events[-1]["units"]
+    assert all(u["end"] - u["start"] <= 100 for u in units)
+    assert units[0]["start"] == 1 and units[-1]["end"] == a.line_count
+    assert not any(e["type"] == "warning" for e in events)
+
+
+def test_route_never_crashes_the_stream(api, monkeypatch):
+    async def broken(*args, **kw):
+        yield {"type": "progress", "step": "blocs", "done": 0, "total": 1}
+        raise RuntimeError("panne")
+
+    monkeypatch.setattr(main, "stream_structure", broken)
+    r = api.post("/structure", json={"code": big_python(5)}, headers={"Authorization": "Bearer good"})
+    events = [json.loads(l) for l in r.text.splitlines() if l]
+    assert events[-1]["type"] == "error" and "RuntimeError" in events[-1]["message"]
