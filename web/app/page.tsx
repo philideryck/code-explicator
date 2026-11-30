@@ -5,13 +5,27 @@ import { useEffect, useRef, useState } from "react";
 import { useAuth } from "@/components/AuthProvider";
 import { ExplanationCard } from "@/components/ExplanationCard";
 import { ExplanationView } from "@/components/ExplanationView";
-import { analyzeCode, streamExplain } from "@/lib/engine";
+import { StructureView, type StructureProgress } from "@/components/StructureView";
+import { analyzeCode, streamExplain, streamStructure } from "@/lib/engine";
 import { listExplanations, updateExplanation } from "@/lib/history";
-import { LANGUAGES, LEVELS, type Explanation, type Level, type LineExplanation } from "@/lib/types";
+import {
+  LANGUAGES,
+  LEVELS,
+  MAX_LINE_MODE,
+  MAX_STRUCTURE_MODE,
+  PREFILL_KEY,
+  type Explanation,
+  type Level,
+  type LineExplanation,
+  type StructureDiagram,
+  type StructurePart,
+  type StructureUnit,
+} from "@/lib/types";
 
-const MAX_CHARS = 20_000;
 // Adresse publique du moteur : le navigateur le réveille dès l'ouverture de la page (offre gratuite Render).
 const ENGINE_PUBLIC_URL = "https://code-explicator-moteur.onrender.com";
+
+type Mode = "lignes" | "structure";
 
 const SAMPLE = `def moyenne(notes):
     if not notes:
@@ -21,15 +35,34 @@ const SAMPLE = `def moyenne(notes):
 
 print(moyenne([12, 15, 9]))`;
 
+const fmt = (n: number) => n.toLocaleString("fr-FR");
+
+interface StructRun {
+  code: string;
+  language: string;
+  level: Level;
+  units: StructureUnit[];
+  parts: StructurePart[];
+  diagrams: StructureDiagram[];
+  overview: string | null;
+  progress: StructureProgress | null;
+  warnings: string[];
+  error: string | null;
+  streaming: boolean;
+  savedId: string | null;
+}
+
 export default function HomePage() {
   const { session, ready } = useAuth();
   const [code, setCode] = useState("");
   const [language, setLanguage] = useState("auto");
   const [detected, setDetected] = useState<string | null>(null);
   const [level, setLevel] = useState<Level>("debutant");
+  const [mode, setMode] = useState<Mode>("lignes");
   const [recent, setRecent] = useState<Explanation[]>([]);
 
-  const [run, setRun] = useState<null | { code: string; language: string; level: Level }>(null);
+  // Ligne par ligne
+  const [run, setRun] = useState<null | { code: string; language: string; level: Level; title?: string }>(null);
   const [lines, setLines] = useState<LineExplanation[]>([]);
   const [summary, setSummary] = useState<string | null>(null);
   const [streaming, setStreaming] = useState(false);
@@ -37,9 +70,18 @@ export default function HomePage() {
   const [savedId, setSavedId] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
+  // Structure
+  const [struct, setStruct] = useState<StructRun | null>(null);
+  const structAbort = useRef<AbortController | null>(null);
+
+  const tooLongForLines = code.length > MAX_LINE_MODE;
+  const tooLong = code.length > MAX_STRUCTURE_MODE;
+  const effectiveMode: Mode = tooLongForLines ? "structure" : mode;
+  const lineCount = code ? code.split("\n").length : 0;
+
   useEffect(() => {
     if (session) listExplanations(6).then(setRecent).catch(() => {});
-  }, [session, savedId]);
+  }, [session, savedId, struct?.savedId]);
 
   // Réveille le moteur pendant que l'utilisateur colle son code (réponse ignorée).
   useEffect(() => {
@@ -50,26 +92,33 @@ export default function HomePage() {
     return () => clearInterval(t);
   }, [session]);
 
+  // Code envoyé depuis une analyse enregistrée (« Expliquer ligne par ligne »).
+  useEffect(() => {
+    try {
+      const raw = sessionStorage.getItem(PREFILL_KEY);
+      if (!raw) return;
+      sessionStorage.removeItem(PREFILL_KEY);
+      const data = JSON.parse(raw) as { code: string; language?: string; level?: Level };
+      setCode(data.code);
+      if (data.language) setLanguage(data.language);
+      if (data.level) setLevel(data.level);
+      setMode("lignes");
+    } catch {}
+  }, []);
+
   // Détection du langage par le moteur Python, après une courte pause de frappe.
   useEffect(() => {
-    if (language !== "auto" || code.trim().length < 8 || code.length > MAX_CHARS) return setDetected(null);
+    if (language !== "auto" || code.trim().length < 8 || tooLong) return setDetected(null);
     const t = setTimeout(() => {
       analyzeCode(code).then((a) => setDetected(a.language)).catch(() => setDetected(null));
-    }, 500);
+    }, 600);
     return () => clearTimeout(t);
-  }, [code, language]);
+  }, [code, language, tooLong]);
 
-  const tooLong = code.length > MAX_CHARS;
-
-  async function explain() {
-    if (!session || !code.trim() || streaming) return;
-    if (tooLong) {
-      setError(`Ton code fait ${code.length.toLocaleString("fr-FR")} caractères : le maximum est ${MAX_CHARS.toLocaleString("fr-FR")} (environ 500 lignes). Colle seulement la partie à expliquer.`);
-      return;
-    }
-    const lang = language === "auto" ? detected ?? "auto" : language;
+  async function explainLines(src: string, lang: string, lvl: Level, title?: string) {
+    if (!session || !src.trim() || streaming) return;
     abortRef.current = new AbortController();
-    setRun({ code: code.replace(/\s+$/, ""), language: lang === "auto" ? "text" : lang, level });
+    setRun({ code: src.replace(/\s+$/, ""), language: lang === "auto" ? "text" : lang, level: lvl, title });
     setLines([]);
     setSummary(null);
     setError(null);
@@ -77,7 +126,7 @@ export default function HomePage() {
     setStreaming(true);
     try {
       await streamExplain(
-        { code, language: lang, level },
+        { code: src, language: lang, level: lvl },
         session.access_token,
         (e) => {
           if (e.type === "meta") setRun((r) => (r ? { ...r, language: e.language } : r));
@@ -86,7 +135,7 @@ export default function HomePage() {
           else if (e.type === "error") setError(e.message);
           else if (e.type === "done") {
             setSavedId(e.id);
-            if (e.id) window.history.replaceState(null, "", `/explication/${e.id}`);
+            if (e.id && !title) window.history.replaceState(null, "", `/explication/${e.id}`);
             if (e.warning) setError(e.warning);
           }
         },
@@ -99,10 +148,86 @@ export default function HomePage() {
     }
   }
 
+  async function explainStructure() {
+    if (!session || !code.trim() || struct?.streaming) return;
+    const lang = language === "auto" ? detected ?? "auto" : language;
+    structAbort.current = new AbortController();
+    setStruct({
+      code: code.replace(/\s+$/, ""),
+      language: lang === "auto" ? "text" : lang,
+      level,
+      units: [],
+      parts: [],
+      diagrams: [],
+      overview: null,
+      progress: { step: "blocs", done: 0, total: 1 },
+      warnings: [],
+      error: null,
+      streaming: true,
+      savedId: null,
+    });
+    const up = (f: (s: StructRun) => StructRun) => setStruct((s) => (s ? f(s) : s));
+    try {
+      await streamStructure(
+        { code, language: lang, level },
+        session.access_token,
+        (e) => {
+          switch (e.type) {
+            case "meta":
+              return up((s) => ({ ...s, language: e.language }));
+            case "progress":
+              return up((s) => ({ ...s, progress: { step: e.step, done: e.done, total: e.total } }));
+            case "unit": {
+              const { type: _t, ...unit } = e;
+              return up((s) => ({ ...s, units: [...s.units, unit] }));
+            }
+            case "overview":
+              return up((s) => ({ ...s, overview: e.text }));
+            case "part": {
+              const { type: _t, ...part } = e;
+              return up((s) => ({ ...s, parts: [...s.parts, part] }));
+            }
+            case "diagram": {
+              const { type: _t, ...d } = e;
+              return up((s) => ({ ...s, diagrams: [...s.diagrams, d] }));
+            }
+            case "warning":
+              return up((s) => ({ ...s, warnings: [...s.warnings, e.message] }));
+            case "error":
+              return up((s) => ({ ...s, error: e.message }));
+            case "done":
+              if (e.id) window.history.replaceState(null, "", `/explication/${e.id}`);
+              return up((s) => ({ ...s, savedId: e.id, warnings: e.warning ? [...s.warnings, e.warning] : s.warnings }));
+          }
+        },
+        structAbort.current.signal,
+      );
+    } catch (err) {
+      if ((err as Error).name !== "AbortError") up((s) => ({ ...s, error: (err as Error).message || "Le moteur ne répond pas." }));
+    } finally {
+      up((s) => ({ ...s, streaming: false, progress: null }));
+    }
+  }
+
+  function start() {
+    if (tooLong || !code.trim()) return;
+    if (effectiveMode === "structure") return explainStructure();
+    const lang = language === "auto" ? detected ?? "auto" : language;
+    return explainLines(code, lang, level);
+  }
+
   function reset() {
     abortRef.current?.abort();
+    structAbort.current?.abort();
     setRun(null);
+    setStruct(null);
     window.history.replaceState(null, "", "/");
+  }
+
+  function backToStructure() {
+    abortRef.current?.abort();
+    setRun(null);
+    if (struct?.savedId) window.history.replaceState(null, "", `/explication/${struct.savedId}`);
   }
 
   async function toggleFavorite(item: Explanation) {
@@ -115,9 +240,12 @@ export default function HomePage() {
   if (!session) {
     return (
       <section className="mx-auto max-w-2xl py-16 text-center">
-        <p className="text-sm font-semibold uppercase tracking-wide text-brand-600 dark:text-brand-300">Explications ligne par ligne</p>
+        <p className="text-sm font-semibold uppercase tracking-wide text-brand-600 dark:text-brand-300">Ligne par ligne · Structure et schémas</p>
         <h1 className="mt-3 text-4xl font-bold tracking-tight sm:text-5xl">Colle ton code, comprends chaque ligne.</h1>
-        <p className="mt-4 text-lg muted">Claude explique ton programme en français, à ton niveau, et garde tout dans ton historique.</p>
+        <p className="mt-4 text-lg muted">
+          Claude explique ton programme en français, à ton niveau : ligne par ligne pour un extrait ; fonctions, objets et schémas pour un
+          programme entier de plusieurs milliers de lignes.
+        </p>
         <Link href="/connexion" className="mt-8 inline-block rounded-xl bg-brand-600 px-6 py-3 font-medium text-white hover:bg-brand-700">
           Commencer gratuitement
         </Link>
@@ -125,17 +253,50 @@ export default function HomePage() {
     );
   }
 
+  const topBtn = "rounded-lg border border-[var(--border)] px-3 py-1.5 text-sm hover:bg-[var(--surface-2)]";
+
   if (run) {
     return (
       <div className="space-y-4">
-        <div className="flex items-center gap-3">
-          <button onClick={reset} className="rounded-lg border border-[var(--border)] px-3 py-1.5 text-sm hover:bg-[var(--surface-2)]">
-            ← Nouveau code
-          </button>
+        <div className="flex flex-wrap items-center gap-3">
+          {struct ? (
+            <button onClick={backToStructure} className={topBtn}>← Retour à la structure</button>
+          ) : (
+            <button onClick={reset} className={topBtn}>← Nouveau code</button>
+          )}
+          {run.title && <span className="font-mono text-sm font-semibold">{run.title}</span>}
           {streaming && <span className="text-sm muted">Claude explique ton code… {lines.length} explications reçues</span>}
           {!streaming && savedId && <span className="text-sm text-emerald-600 dark:text-emerald-400">Enregistré dans l'historique</span>}
         </div>
         <ExplanationView code={run.code} language={run.language} level={run.level} lines={lines} summary={summary} streaming={streaming} error={error} />
+      </div>
+    );
+  }
+
+  if (struct) {
+    return (
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-center gap-3">
+          <button onClick={reset} className={topBtn}>← Nouveau code</button>
+          {struct.streaming && (
+            <button onClick={() => structAbort.current?.abort()} className={`${topBtn} text-red-600 dark:text-red-400`}>Arrêter</button>
+          )}
+          {!struct.streaming && struct.savedId && <span className="text-sm text-emerald-600 dark:text-emerald-400">Enregistré dans l'historique</span>}
+        </div>
+        <StructureView
+          code={struct.code}
+          language={struct.language}
+          level={struct.level}
+          overview={struct.overview}
+          units={struct.units}
+          parts={struct.parts}
+          diagrams={struct.diagrams}
+          progress={struct.progress}
+          streaming={struct.streaming}
+          error={struct.error}
+          warnings={struct.warnings}
+          onExplainUnit={(u, src) => explainLines(src, struct.language, struct.level, `${u.name} (lignes ${u.start} à ${u.end})`)}
+        />
       </div>
     );
   }
@@ -148,7 +309,7 @@ export default function HomePage() {
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
             <h1 className="text-2xl font-bold tracking-tight">Quel code veux-tu comprendre ?</h1>
-            <p className="mt-1 text-sm muted">Colle-le ci-dessous, choisis ton niveau, et Claude l'explique ligne par ligne.</p>
+            <p className="mt-1 text-sm muted">Colle un extrait ou un programme entier : plus de 10 000 lignes acceptées.</p>
           </div>
           {!code && (
             <button onClick={() => setCode(SAMPLE)} className="text-sm font-medium text-brand-600 hover:underline dark:text-brand-300">
@@ -163,7 +324,7 @@ export default function HomePage() {
           value={code}
           onChange={(e) => setCode(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) explain();
+            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) start();
           }}
           spellCheck={false}
           placeholder="// Colle ton code ici"
@@ -172,9 +333,33 @@ export default function HomePage() {
         />
 
         <p id="code-count" className={`mt-1 text-right text-xs ${tooLong ? "font-semibold text-red-600" : "muted"}`}>
-          {code.length.toLocaleString("fr-FR")} / {MAX_CHARS.toLocaleString("fr-FR")} caractères
-          {tooLong && " : trop long, colle seulement la partie à expliquer (environ 500 lignes maximum)"}
+          {fmt(lineCount)} lignes · {fmt(code.length)} caractères
+          {tooLong && ` : trop long, ${fmt(MAX_STRUCTURE_MODE)} caractères au maximum`}
         </p>
+
+        <fieldset className="mt-4">
+          <legend className="mb-1 block text-xs font-semibold uppercase tracking-wide muted">Ce que tu veux</legend>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <label
+              className={`flex gap-3 rounded-xl border p-3 ${effectiveMode === "lignes" ? "border-brand-500 bg-brand-50 dark:bg-brand-900/30" : "border-[var(--border)]"} ${tooLongForLines ? "cursor-not-allowed opacity-50" : "cursor-pointer"}`}
+            >
+              <input type="radio" name="mode" checked={effectiveMode === "lignes"} disabled={tooLongForLines} onChange={() => setMode("lignes")} className="mt-1 accent-brand-600" />
+              <span>
+                <span className="block font-medium">📖 Ligne par ligne</span>
+                <span className="block text-sm muted">
+                  {tooLongForLines ? `Jusqu'à ${fmt(MAX_LINE_MODE)} caractères (environ 500 lignes).` : "Chaque ligne expliquée, pour un extrait."}
+                </span>
+              </span>
+            </label>
+            <label className={`flex cursor-pointer gap-3 rounded-xl border p-3 ${effectiveMode === "structure" ? "border-brand-500 bg-brand-50 dark:bg-brand-900/30" : "border-[var(--border)]"}`}>
+              <input type="radio" name="mode" checked={effectiveMode === "structure"} onChange={() => setMode("structure")} className="mt-1 accent-brand-600" />
+              <span>
+                <span className="block font-medium">🗺️ Structure et schémas</span>
+                <span className="block text-sm muted">Fonctions, objets, plan, carte mentale, ordinogrammes, arbres de décision.</span>
+              </span>
+            </label>
+          </div>
+        </fieldset>
 
         <div className="mt-4 flex flex-col gap-4 sm:flex-row sm:items-end">
           <div>
@@ -205,14 +390,18 @@ export default function HomePage() {
           </fieldset>
 
           <button
-            onClick={explain}
+            onClick={start}
             disabled={!code.trim() || tooLong}
             className="rounded-xl bg-brand-600 px-6 py-2.5 font-medium text-white shadow-sm hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-50 sm:ml-auto"
           >
-            Expliquer{shownLang ? ` le ${LANGUAGES[shownLang]}` : ""}
+            {effectiveMode === "structure" ? "Analyser la structure" : "Expliquer"}
+            {shownLang ? ` · ${LANGUAGES[shownLang]}` : ""}
             <span className="ml-2 hidden text-xs opacity-70 sm:inline">Ctrl+Entrée</span>
           </button>
         </div>
+        {effectiveMode === "structure" && code.length > 100_000 && (
+          <p className="mt-3 text-xs muted">Gros programme : compte quelques minutes. Les fonctions s'affichent au fur et à mesure de la lecture.</p>
+        )}
       </section>
 
       {recent.length > 0 && (
