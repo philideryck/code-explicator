@@ -65,3 +65,11 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .code-line { transition: none; }
 }
+
+/* Schémas Mermaid : s'adaptent à la largeur, centrés. */
+.mermaid-box svg {
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+  display: block;
+}
