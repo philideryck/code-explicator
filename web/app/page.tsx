@@ -124,6 +124,7 @@ export default function HomePage() {
     setError(null);
     setSavedId(null);
     setStreaming(true);
+    let ended = false;
     try {
       await streamExplain(
         { code: src, language: lang, level: lvl },
@@ -132,8 +133,11 @@ export default function HomePage() {
           if (e.type === "meta") setRun((r) => (r ? { ...r, language: e.language } : r));
           else if (e.type === "line") setLines((prev) => [...prev, { line: e.line, end: e.end, text: e.text }]);
           else if (e.type === "summary") setSummary(e.text);
-          else if (e.type === "error") setError(e.message);
-          else if (e.type === "done") {
+          else if (e.type === "error") {
+            ended = true;
+            setError(e.message);
+          } else if (e.type === "done") {
+            ended = true;
             setSavedId(e.id);
             if (e.id && !title) window.history.replaceState(null, "", `/explication/${e.id}`);
             if (e.warning) setError(e.warning);
@@ -141,6 +145,7 @@ export default function HomePage() {
         },
         abortRef.current.signal,
       );
+      if (!ended && !abortRef.current.signal.aborted) setError("La connexion avec le moteur a été coupée avant la fin. Réessaie.");
     } catch (err) {
       if ((err as Error).name !== "AbortError") setError((err as Error).message || "Le moteur ne répond pas.");
     } finally {
@@ -167,6 +172,7 @@ export default function HomePage() {
       savedId: null,
     });
     const up = (f: (s: StructRun) => StructRun) => setStruct((s) => (s ? f(s) : s));
+    let ended = false;
     try {
       await streamStructure(
         { code, language: lang, level },
@@ -194,14 +200,18 @@ export default function HomePage() {
             case "warning":
               return up((s) => ({ ...s, warnings: [...s.warnings, e.message] }));
             case "error":
+              ended = true;
               return up((s) => ({ ...s, error: e.message }));
             case "done":
+              ended = true;
               if (e.id) window.history.replaceState(null, "", `/explication/${e.id}`);
               return up((s) => ({ ...s, savedId: e.id, warnings: e.warning ? [...s.warnings, e.warning] : s.warnings }));
           }
         },
         structAbort.current.signal,
       );
+      if (!ended && !structAbort.current.signal.aborted)
+        up((s) => ({ ...s, error: s.error ?? "La connexion avec le moteur a été coupée avant la fin. Réessaie : les blocs déjà lus s'affichent quand même." }));
     } catch (err) {
       if ((err as Error).name !== "AbortError") up((s) => ({ ...s, error: (err as Error).message || "Le moteur ne répond pas." }));
     } finally {
