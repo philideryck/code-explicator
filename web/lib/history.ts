@@ -1,7 +1,7 @@
 import { supabase } from "./supabase";
 import type { Explanation } from "./types";
 
-const COLUMNS = "id,title,language,level,code,summary,lines,tags,is_favorite,share_slug,created_at";
+const COLUMNS = "id,title,language,level,code,summary,lines,tags,is_favorite,share_slug,created_at,structure";
 
 export async function listExplanations(limit = 60): Promise<Explanation[]> {
   const { data, error } = await supabase.from("explanations").select(COLUMNS).order("created_at", { ascending: false }).limit(limit);
