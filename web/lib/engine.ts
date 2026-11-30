@@ -1,8 +1,7 @@
 import type { Level, LineExplanation } from "./types";
 
-const RAW_ENGINE_URL = process.env.NEXT_PUBLIC_ENGINE_URL || "http://localhost:8000";
-// Render peut fournir l'hôte seul (sans https://).
-const ENGINE_URL = (RAW_ENGINE_URL.includes("://") ? RAW_ENGINE_URL : `https://${RAW_ENGINE_URL}`).replace(/\/$/, "");
+// Le site relaie lui-même les appels au moteur (app/moteur/[...chemin]/route.ts) : pas de CORS.
+const ENGINE_URL = "/moteur";
 
 export type EngineEvent =
   | { type: "meta"; language: string; language_label: string; line_count: number }

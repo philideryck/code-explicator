@@ -21,7 +21,7 @@ services:
         value: "50"
       # Adresse publique du site (la propriété « host » de Render ne donne que le nom interne).
       - key: CORS_ORIGINS
-        value: https://code-explicator-app.onrender.com
+        value: https://code-explicator-web.onrender.com
 
   - type: web
     name: code-explicator-app
@@ -40,4 +40,4 @@ services:
         value: sb_publishable_IzMwVkrVMyj3Rb-5YjI7vQ_dnJYsSVC
       # Adresse publique du moteur, appelée par le navigateur.
       - key: NEXT_PUBLIC_ENGINE_URL
-        value: https://code-explicator-moteur.onrender.com
+        value: https://code-explicator-engine.onrender.com
