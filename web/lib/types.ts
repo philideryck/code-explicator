@@ -18,7 +18,50 @@ export interface Explanation {
   is_favorite: boolean;
   share_slug: string | null;
   created_at: string;
+  /** Présent pour les analyses en mode Structure (gros programmes). */
+  structure?: Structure | null;
 }
+
+export interface StructureUnit {
+  name: string;
+  kind: string;
+  parent: string | null;
+  start: number;
+  end: number;
+  role: string;
+  inputs: string;
+  outputs: string;
+  calls: string[];
+  details: string;
+  flow: string;
+}
+
+export interface StructurePart {
+  title: string;
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface StructureDiagram {
+  kind: string;
+  title: string;
+  caption: string;
+  mermaid: string;
+}
+
+export interface Structure {
+  units: StructureUnit[];
+  parts: StructurePart[];
+  diagrams: StructureDiagram[];
+  chunks?: number;
+}
+
+/** Limites : ligne par ligne jusqu'à 20 000 caractères, mode Structure jusqu'à 1 000 000. */
+export const MAX_LINE_MODE = 20_000;
+export const MAX_STRUCTURE_MODE = 1_000_000;
+/** Clé sessionStorage : code à expliquer ligne par ligne, envoyé depuis une analyse enregistrée. */
+export const PREFILL_KEY = "ce:prefill";
 
 export const LEVELS: { value: Level; label: string; hint: string }[] = [
   { value: "debutant", label: "Débutant", hint: "Mots simples et analogies" },
